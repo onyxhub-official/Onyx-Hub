@@ -3,6 +3,8 @@
 --   1) moveTractor sekarang bergerak halus (interpolasi per frame), bukan teleport instan
 --   2) CFG ditambah tpSpeed, tpMaxTime, tpSnapDistance
 --   3) pemeriksaan panjang 15880 dan loader OB dihapus (tidak relevan lagi)
+--   4) kosongkan tangki memakai rasio kapasitas + jeda kandang bersih (bukan angka tetap 200)
+--   5) traktor mengalah ke FEED memakai syarat yang sama dengan feedOne di farm (18 domba lapar + palung hidup 0/100)
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -19,7 +21,10 @@ local CFG = {
  claimMin = 1000,               -- ConvertConfig.KLAIM_MIN
  processTime = 4.5,             -- ConvertConfig.LAMA_PROSES
  fullRatio = 0.97,              -- tangki dianggap penuh di rasio ini
- minUnload = 200,               -- kosongkan tangki kalau kandang bersih dan muatan >= ini
+ minUnload = 200,               -- batas bawah mutlak: di bawah ini tidak pernah dikosongkan karena "bersih"
+ minUnloadRatio = 0.5,          -- kandang bersih: kosongkan jika muatan >= rasio ini dari kapasitas tangki (belum dikalibrasi)
+ cleanUnloadDelay = 180,        -- detik: kandang bersih selama ini dan muatan >= minUnload -> kosongkan juga
+ requiredSheep = 18,            -- harus sama dengan REQUIRED_SHEEP di farm (feed hanya jalan saat semua domba lapar)
  unloadDistance = 20,           -- jarak parkir dari pusat mesin (harus < machineRange)
  claimGold = true,              -- klaim gold otomatis setelah proses selesai
  quiet = 4, idle = 3,           -- detik: tenang sebelum lanjut / jeda saat kandang bersih
@@ -174,23 +179,67 @@ local function readStock(feeder)
  end
  return nil
 end
+-- Syarat FEED di farm (feedOne): SEMUA domba di kandang sendiri lapar, lalu ada palung hidup berstok 0.
+-- Traktor hanya mengalah kalau syarat itu terpenuhi, supaya tidak menunggu feed yang sedang ditahan farm.
+local function ownPen()
+ local kandang = player:GetAttribute("Ternak_Kandang")
+ if type(kandang) ~= "string" or not kandang:match("^Kandang_%d+$") then return nil, nil end
+ local area = workspace:FindFirstChild("Kawasan_Kos")
+ area = area and area:FindFirstChild("Lahan_Ternak")
+ return kandang, area and area:FindFirstChild(kandang)
+end
+local function allSheepHungry()
+ local _, pen = ownPen()
+ local farm = workspace:FindFirstChild("TernakLokal")
+ if not pen or not farm then return false end
+ local okBox, penFrame, penSize = pcall(function() return pen:GetBoundingBox() end)
+ if not okBox or not penFrame then return false end
+ local half = penSize / 2 + Vector3.new(2, 50, 2)
+ local total, hungry = 0, 0
+ for _, sheep in ipairs(farm:GetChildren()) do
+  if sheep:IsA("Model") and sheep.Name:match("^Domba_") then
+   local okPivot, pivot = pcall(function() return sheep:GetPivot() end)
+   if okPivot and pivot then
+    local p = penFrame:PointToObjectSpace(pivot.Position)
+    if math.abs(p.X) <= half.X and math.abs(p.Y) <= half.Y and math.abs(p.Z) <= half.Z then
+     local bodyPart = sheep:FindFirstChild("Domba")
+     local billboard = bodyPart and bodyPart:FindFirstChild("LaparBillboard")
+     local label = billboard and billboard:FindFirstChild("Teks")
+     if billboard and billboard:IsA("BillboardGui") and label and (label:IsA("TextLabel") or label:IsA("TextButton")) then
+      total += 1
+      if billboard.Enabled and tostring(label.Text):lower() == "lapar" then hungry += 1 end
+     end
+    end
+   end
+  end
+ end
+ return total == CFG.requiredSheep and hungry == CFG.requiredSheep
+end
+-- Palung hidup (TernakLokal) dipakai lebih dulu; Palung_1/2 di Lahan_Ternak bisa dekorasi berlabel 0/100 palsu.
+local function liveFeeders()
+ local out = {}
+ local kandang, pen = ownPen()
+ if not kandang then return out end
+ local number = kandang:match("Kandang_(%d+)")
+ local farm = workspace:FindFirstChild("TernakLokal")
+ if farm then
+  for _, suffix in ipairs({ "_1", "_2" }) do
+   local feeder = farm:FindFirstChild("Palung_Kandang_" .. number .. suffix, true)
+   if feeder then out[#out + 1] = feeder end
+  end
+ end
+ if #out > 0 then return out end
+ for _, n in ipairs({ "Palung_1", "Palung_2" }) do
+  local feeder = pen and pen:FindFirstChild(n, true)
+  if feeder then out[#out + 1] = feeder end
+ end
+ return out
+end
 local function feedNeeded()
  if farmState().feed ~= true then return false end
- local kandang = player:GetAttribute("Ternak_Kandang")
- if type(kandang) ~= "string" or not kandang:match("^Kandang_%d+$") then return false end
- local number = kandang:match("Kandang_(%d+)")
- local ternak = workspace:FindFirstChild("Kawasan_Kos")
- ternak = ternak and ternak:FindFirstChild("Lahan_Ternak")
- local pen = ternak and ternak:FindFirstChild(kandang)
- local lokal = workspace:FindFirstChild("TernakLokal")
- local names = { "Palung_1", "Palung_2" }
- for _, n in ipairs(names) do
-  local feeder = pen and pen:FindFirstChild(n, true)
-  if feeder and readStock(feeder) == 0 then return true end
- end
- for _, suffix in ipairs({ "_1", "_2" }) do
-  local feeder = lokal and lokal:FindFirstChild("Palung_Kandang_" .. number .. suffix, true)
-  if feeder and readStock(feeder) == 0 then return true end
+ if not allSheepHungry() then return false end
+ for _, feeder in ipairs(liveFeeders()) do
+  if readStock(feeder) == 0 then return true end
  end
  return false
 end
@@ -379,7 +428,21 @@ local function nearestMachine(from)
  end
  return best
 end
+-- Kosongkan tangki hanya jika: hampir penuh; ATAU kandang bersih dan muatan >= rasio kapasitas;
+-- ATAU kandang sudah bersih lama dan masih ada sisa >= minUnload. Mencegah bolak-balik ke mesin untuk muatan kecil.
+local cleanSince = nil
+local function shouldUnload(count, isi, cap)
+ if isi >= cap * CFG.fullRatio then return true end
+ if count > 0 then
+  cleanSince = nil
+  return false
+ end
+ cleanSince = cleanSince or os.clock()
+ if isi >= math.max(CFG.minUnload, cap * CFG.minUnloadRatio) then return true end
+ return isi >= CFG.minUnload and os.clock() - cleanSince >= CFG.cleanUnloadDelay
+end
 local function unload(m)
+ cleanSince = nil
  local akar = m.PrimaryPart or m:FindFirstChild("Akar")
  local machine = akar and nearestMachine(akar.Position)
  if not machine then return setStatus("mesin convert tidak ditemukan") end
@@ -407,13 +470,13 @@ local function collectStep(m)
  local list = dungList()
  if not list then return setStatus("belum punya kandang") end
  local isi, cap = tank()
- if isi >= cap * CFG.fullRatio or (#list == 0 and isi >= CFG.minUnload) then
+ if shouldUnload(#list, isi, cap) then
   return unload(m)
  end
  if #list == 0 then
   release()
   dismount()
-  return setStatus(string.format("kandang bersih | muatan %d", isi))
+  return setStatus(string.format("kandang bersih | muatan %d/%d", isi, cap))
  end
  local akar = m.PrimaryPart or m:FindFirstChild("Akar")
  local target, near = pickTarget(list, akar.Position)
@@ -462,12 +525,12 @@ local function cycle()
  if reason then return waitFree(reason) end
  local list = dungList()
  if not list then return setStatus("belum punya kandang") end
- local isi = tank()
- if #list == 0 and isi < CFG.minUnload then
+ local isi, cap = tank()
+ if #list == 0 and not shouldUnload(0, isi, cap) then
   release()
   local parked = getTractor()
   if parked and isMounted(parked) then dismount() end
-  return setStatus(string.format("kandang bersih | muatan %d", isi))
+  return setStatus(string.format("kandang bersih | muatan %d/%d", isi, cap))
  end
  claim()
  local m = getTractor()
