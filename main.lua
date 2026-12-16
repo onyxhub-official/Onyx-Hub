@@ -366,3 +366,23 @@ task.spawn(function()
         warn("[Onyx Hub] Modul Auto Tanam error: " .. tostring(runError))
     end
 end)
+
+-- MODUL: ONYX AUTO TRAKTOR (dimuat terpisah; kalau gagal, hub tetap jalan)
+task.spawn(function()
+    local okGet, moduleSource = pcall(function()
+        return game:HttpGet("https://raw.githubusercontent.com/onyxhub-official/Onyx-Hub/main/onyx_traktor.lua?v=" .. tostring(os.time()))
+    end)
+    if not okGet or type(moduleSource) ~= "string" or #moduleSource < 1000 then
+        warn("[Onyx Hub] Modul Auto Traktor tidak dapat diambil.")
+        return
+    end
+    local moduleChunk, moduleError = loadstring(moduleSource)
+    if type(moduleChunk) ~= "function" then
+        warn("[Onyx Hub] Modul Auto Traktor gagal dimuat: " .. tostring(moduleError))
+        return
+    end
+    local okRun, runError = pcall(moduleChunk)
+    if not okRun then
+        warn("[Onyx Hub] Modul Auto Traktor error: " .. tostring(runError))
+    end
+end)
