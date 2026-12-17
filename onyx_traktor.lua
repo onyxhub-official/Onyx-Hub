@@ -5,6 +5,8 @@
 --   3) pemeriksaan panjang 15880 dan loader OB dihapus (tidak relevan lagi)
 --   4) kosongkan tangki memakai rasio kapasitas + jeda kandang bersih (bukan angka tetap 200)
 --   5) traktor mengalah ke FEED memakai syarat yang sama dengan feedOne di farm (18 domba lapar + palung hidup 0/100)
+--   6) Kristal Es diambil manual (turun dari traktor); kotoran hanya diambil saat 18 domba lapar;
+--      kalau karakter jauh dari kandang, pindah ke kandang dulu supaya area termuat (scout, pola yang sama dengan farm)
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -31,6 +33,9 @@ local CFG = {
  tpSpeed = 70,                  -- studs/detik kecepatan gerak traktor (BELUM dikalibrasi, naikkan/turunkan sendiri)
  tpMaxTime = 2.5,               -- detik, batas durasi satu perpindahan (jarak jauh otomatis lebih cepat)
  tpSnapDistance = 3,            -- jarak di bawah ini langsung dipindah tanpa animasi
+ iceRetry = 2,                  -- detik: jeda sebelum mencoba lagi kristal es yang gagal diambil
+ scoutDistance = 60,            -- studs dari kandang (nilai sama dengan SCOUT_DISTANCE farm, belum dikalibrasi): lebih jauh -> pindah ke kandang dulu
+ scoutRetry = 8,                -- detik antar perpindahan scout
 }
 local alive, enabled = true, false
 local mine, foreignSince = false, nil
@@ -52,6 +57,11 @@ local function setStatus(text)
  lastLine = text:sub(1, 46)
  log(text)
  paint()
+end
+local idlePause = false
+local function idleStatus(text)
+ idlePause = true
+ setStatus(text)
 end
 hubGui = player:WaitForChild("PlayerGui"):WaitForChild("RaelsTricksV18", 60)
 local scroll = hubGui and hubGui:FindFirstChild("FeatureScroll", true)
@@ -188,32 +198,43 @@ local function ownPen()
  area = area and area:FindFirstChild("Lahan_Ternak")
  return kandang, area and area:FindFirstChild(kandang)
 end
-local function allSheepHungry()
+local hungerCache = { at = -10, all = false, hungry = 0, total = 0 }
+-- Mengembalikan: semuaLapar, jumlahLapar, jumlahDomba. Di-cache 0.8 detik kecuali fresh = true.
+local function sheepHunger(fresh)
+ local now = os.clock()
+ if not fresh and now - hungerCache.at < 0.8 then
+  return hungerCache.all, hungerCache.hungry, hungerCache.total
+ end
+ local total, hungry = 0, 0
  local _, pen = ownPen()
  local farm = workspace:FindFirstChild("TernakLokal")
- if not pen or not farm then return false end
- local okBox, penFrame, penSize = pcall(function() return pen:GetBoundingBox() end)
- if not okBox or not penFrame then return false end
- local half = penSize / 2 + Vector3.new(2, 50, 2)
- local total, hungry = 0, 0
- for _, sheep in ipairs(farm:GetChildren()) do
-  if sheep:IsA("Model") and sheep.Name:match("^Domba_") then
-   local okPivot, pivot = pcall(function() return sheep:GetPivot() end)
-   if okPivot and pivot then
-    local p = penFrame:PointToObjectSpace(pivot.Position)
-    if math.abs(p.X) <= half.X and math.abs(p.Y) <= half.Y and math.abs(p.Z) <= half.Z then
-     local bodyPart = sheep:FindFirstChild("Domba")
-     local billboard = bodyPart and bodyPart:FindFirstChild("LaparBillboard")
-     local label = billboard and billboard:FindFirstChild("Teks")
-     if billboard and billboard:IsA("BillboardGui") and label and (label:IsA("TextLabel") or label:IsA("TextButton")) then
-      total += 1
-      if billboard.Enabled and tostring(label.Text):lower() == "lapar" then hungry += 1 end
+ local okBox, penFrame, penSize
+ if pen and farm then
+  okBox, penFrame, penSize = pcall(function() return pen:GetBoundingBox() end)
+ end
+ if okBox and penFrame then
+  local half = penSize / 2 + Vector3.new(2, 50, 2)
+  for _, sheep in ipairs(farm:GetChildren()) do
+   if sheep:IsA("Model") and sheep.Name:match("^Domba_") then
+    local okPivot, pivot = pcall(function() return sheep:GetPivot() end)
+    if okPivot and pivot then
+     local p = penFrame:PointToObjectSpace(pivot.Position)
+     if math.abs(p.X) <= half.X and math.abs(p.Y) <= half.Y and math.abs(p.Z) <= half.Z then
+      local bodyPart = sheep:FindFirstChild("Domba")
+      local billboard = bodyPart and bodyPart:FindFirstChild("LaparBillboard")
+      local label = billboard and billboard:FindFirstChild("Teks")
+      if billboard and billboard:IsA("BillboardGui") and label and (label:IsA("TextLabel") or label:IsA("TextButton")) then
+       total += 1
+       if billboard.Enabled and tostring(label.Text):lower() == "lapar" then hungry += 1 end
+      end
      end
     end
    end
   end
  end
- return total == CFG.requiredSheep and hungry == CFG.requiredSheep
+ local all = total == CFG.requiredSheep and hungry == CFG.requiredSheep
+ hungerCache = { at = now, all = all, hungry = hungry, total = total }
+ return all, hungry, total
 end
 -- Palung hidup (TernakLokal) dipakai lebih dulu; Palung_1/2 di Lahan_Ternak bisa dekorasi berlabel 0/100 palsu.
 local function liveFeeders()
@@ -235,9 +256,9 @@ local function liveFeeders()
  end
  return out
 end
-local function feedNeeded()
+local function feedNeeded(fresh)
  if farmState().feed ~= true then return false end
- if not allSheepHungry() then return false end
+ if not sheepHunger(fresh) then return false end
  for _, feeder in ipairs(liveFeeders()) do
   if readStock(feeder) == 0 then return true end
  end
@@ -256,7 +277,7 @@ local function yieldReason(fresh)
  local reason = nil
  if homeworkOn() and (genv.ONYX_HOMEWORK_TP_BUSY == true or genv.ONYX_HOMEWORK_ACTION_BUSY == true or homeworkPending()) then
   reason = "homework"
- elseif feedNeeded() then
+ elseif feedNeeded(fresh) then
   reason = "pakan"
  end
  cache.at, cache.reason = now, reason
@@ -384,6 +405,219 @@ local function moveTractor(m, target)
  end
 end
 
+-- ===== Kristal Es (diambil manual, traktor tidak bisa mengangkutnya) + scout kandang =====
+local iceCooldown = setmetatable({}, { __mode = "k" })
+local iceCache = { at = -10, list = {} }
+local lastScout, lastPenPosition = 0, nil
+local function promptPosition(prompt)
+ if not prompt or not prompt.Parent then return nil end
+ local parent = prompt.Parent
+ if parent:IsA("Attachment") then return parent.WorldPosition end
+ if parent:IsA("BasePart") then return parent.Position end
+ local model = parent:IsA("Model") and parent or parent:FindFirstAncestorWhichIsA("Model")
+ if model then
+  local part = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+  if part then return part.Position end
+ end
+ local part = parent:FindFirstChildWhichIsA("BasePart", true)
+ return part and part.Position
+end
+-- Pengenal sama dengan isDroppingPrompt di farm: kata "kristal" / "ice crystal" / "kristales" + aksi ambil/pickup/collect.
+local function isIcePrompt(o, usePath)
+ if not o:IsA("ProximityPrompt") then return false end
+ local action = (o.ActionText or ""):lower()
+ local object = (o.ObjectText or ""):lower()
+ local name = o.Name:lower()
+ local meta = action .. " " .. object .. " " .. name
+ if usePath then
+  local okPath, path = pcall(function() return o:GetFullName():lower() end)
+  if okPath then meta = meta .. " " .. path end
+ end
+ local isIce = meta:find("kristal", 1, true) ~= nil
+  or meta:find("ice crystal", 1, true) ~= nil
+  or meta:find("kristales", 1, true) ~= nil
+ if not isIce then return false end
+ return action:find("ambil", 1, true) ~= nil or action:find("pickup", 1, true) ~= nil or action:find("collect", 1, true) ~= nil
+  or name:find("ambil", 1, true) ~= nil or name:find("pickup", 1, true) ~= nil or name:find("collect", 1, true) ~= nil
+end
+-- Akar pemindaian sama dengan getDroppingRoots di farm (wadah kotoran kandang sendiri, kandang, wadah lain bernama kandang itu).
+local function dropRoots()
+ local roots, seen = {}, {}
+ local function add(object)
+  if object and not seen[object] then
+   seen[object] = true
+   roots[#roots + 1] = object
+  end
+ end
+ local kandang, pen = ownPen()
+ if not kandang then return roots end
+ local farm = workspace:FindFirstChild("TernakLokal")
+ add(farm and farm:FindFirstChild("KotoranSaya_" .. kandang))
+ add(pen)
+ if farm then
+  for _, child in ipairs(farm:GetChildren()) do
+   if not child.Name:match("^Domba_") and child.Name:find(kandang .. "%f[%D]") then add(child) end
+  end
+ end
+ return roots
+end
+local function iceList(fresh)
+ local now = os.clock()
+ if not fresh and now - iceCache.at < 0.6 then return iceCache.list end
+ local out, seen = {}, {}
+ for _, scanRoot in ipairs(dropRoots()) do
+  for _, o in ipairs(scanRoot:GetDescendants()) do
+   if o:IsA("ProximityPrompt") and not seen[o] and o.Enabled and isIcePrompt(o, true) then
+    seen[o] = true
+    local last = iceCooldown[o]
+    if not last or now - last >= CFG.iceRetry then
+     local pos = promptPosition(o)
+     if pos then out[#out + 1] = { prompt = o, pos = pos } end
+    end
+   end
+  end
+ end
+ iceCache = { at = now, list = out }
+ return out
+end
+local function firePrompt(prompt)
+ if not prompt or not prompt.Parent or not prompt.Enabled then return false end
+ if typeof(fireproximityprompt) == "function" then
+  if pcall(fireproximityprompt, prompt) then return true end
+ end
+ return (pcall(function()
+  prompt:InputHoldBegin()
+  task.wait(math.max(prompt.HoldDuration, 0.2) + 0.15)
+  prompt:InputHoldEnd()
+ end))
+end
+local function standPoint(prompt, pos)
+ local approach = pos + Vector3.new(0, 2, 0)
+ local parent = prompt.Parent
+ local frame
+ if parent:IsA("Attachment") then
+  frame = parent.WorldCFrame
+ elseif parent:IsA("BasePart") then
+  frame = parent.CFrame
+ else
+  local part = parent:FindFirstAncestorWhichIsA("BasePart") or parent:FindFirstChildWhichIsA("BasePart", true)
+  if part then frame = part.CFrame end
+ end
+ if frame then
+  local offset = math.max(3, math.min((prompt.MaxActivationDistance or 10) * 0.55, 7))
+  approach = frame.Position + frame.LookVector * offset + Vector3.new(0, 2, 0)
+ end
+ return approach
+end
+-- Karakter meluncur halus ke titik berdiri (parameter kecepatan sama dengan traktor).
+local function glideCharacter(goalPos, lookAt)
+ local root = body()
+ if not root then return false end
+ local function put(p)
+  if (p - lookAt).Magnitude < 0.01 then
+   root.CFrame = CFrame.new(p)
+  else
+   root.CFrame = CFrame.lookAt(p, lookAt)
+  end
+  root.AssemblyLinearVelocity = Vector3.zero
+ end
+ local startPos = root.Position
+ local dist = (goalPos - startPos).Magnitude
+ if dist <= CFG.tpSnapDistance then
+  put(goalPos)
+  return true
+ end
+ local duration = math.clamp(dist / CFG.tpSpeed, 0.15, CFG.tpMaxTime)
+ local t0 = os.clock()
+ while true do
+  if not (hubAlive() and enabled) or not root.Parent then return false end
+  local a = math.clamp((os.clock() - t0) / duration, 0, 1)
+  put(startPos:Lerp(goalPos, a * a * (3 - 2 * a)))
+  if a >= 1 then return true end
+  RunService.Heartbeat:Wait()
+ end
+end
+local function pickupIce(entry)
+ local prompt = entry.prompt
+ if not (prompt.Parent and prompt.Enabled) then return true end
+ local pos = promptPosition(prompt) or entry.pos
+ if not glideCharacter(standPoint(prompt, pos), pos) then return false end
+ task.wait(0.15)
+ local root = body()
+ if not root or (root.Position - pos).Magnitude > math.max(12, (prompt.MaxActivationDistance or 10) + 4) then return false end
+ if not firePrompt(prompt) then return false end
+ local started = os.clock()
+ while hubAlive() and enabled and os.clock() - started < 3 do
+  task.wait(0.15)
+  if not prompt.Parent or not prompt.Enabled then return true end
+ end
+ return false
+end
+local function collectIce()
+ if #iceList(true) == 0 then return false end
+ claim()
+ local tractor = getTractor()
+ if tractor and isMounted(tractor) then
+  setStatus("kristal es: turun dari traktor")
+  dismount()
+ end
+ local rounds = 0
+ while hubAlive() and enabled and rounds < 80 do
+  local list = iceList(true)
+  if #list == 0 then break end
+  if yieldReason() then break end
+  local root = body()
+  if not root then break end
+  table.sort(list, function(a, b)
+   return (a.pos - root.Position).Magnitude < (b.pos - root.Position).Magnitude
+  end)
+  local entry = list[1]
+  setStatus(string.format("ambil kristal es | sisa %d", #list))
+  claim()
+  if not pickupIce(entry) then iceCooldown[entry.prompt] = os.clock() end
+  rounds += 1
+  task.wait(0.1)
+ end
+ release()
+ return true
+end
+local function penPosition()
+ local _, pen = ownPen()
+ if pen then
+  local okBox, boxFrame = pcall(function() return pen:GetBoundingBox() end)
+  if okBox and boxFrame then
+   lastPenPosition = boxFrame.Position
+  else
+   local okPivot, pivot = pcall(function() return pen:GetPivot() end)
+   if okPivot and pivot then lastPenPosition = pivot.Position end
+  end
+ end
+ return lastPenPosition
+end
+-- Karakter jauh dari kandang: pindah ke kandang supaya kotoran, kristal es, domba, dan traktor termuat (StreamingEnabled).
+-- Tidak dijalankan saat sedang duduk di traktor.
+local function scoutIfFar()
+ if not workspace.StreamingEnabled then return false end
+ if os.clock() - lastScout < CFG.scoutRetry then return false end
+ local root = body()
+ if not root then return false end
+ local parked = getTractor()
+ if parked and isMounted(parked) then return false end
+ local penPos = penPosition()
+ if not penPos then
+  setStatus("posisi kandang belum diketahui, dekati kandang sekali")
+  return false
+ end
+ if (root.Position - penPos).Magnitude <= CFG.scoutDistance then return false end
+ lastScout = os.clock()
+ claim()
+ setStatus("jauh dari kandang, menuju kandang")
+ root.CFrame = CFrame.new(penPos + Vector3.new(0, 4, 0))
+ task.wait(1.5)
+ release()
+ return true
+end
+
 local function rideHeight(m)
  local akar = m.PrimaryPart or m:FindFirstChild("Akar")
  return (akar and tonumber(akar:GetAttribute("TinggiAkar")) or 1) + 0.8
@@ -396,7 +630,7 @@ local function dungList()
  local out = {}
  if not box then return out end
  for _, o in ipairs(box:GetDescendants()) do
-  if o:IsA("ProximityPrompt") and o.Name == "AmbilKotoran" and o.Enabled and o.ObjectText == "Kotoran" then
+  if o:IsA("ProximityPrompt") and o.Name == "AmbilKotoran" and o.Enabled and o.ObjectText == "Kotoran" and not isIcePrompt(o, false) then
    local part = o.Parent
    if part and part:IsA("BasePart") then out[#out + 1] = part.Position end
   end
@@ -469,6 +703,8 @@ end
 local function collectStep(m)
  local list = dungList()
  if not list then return setStatus("belum punya kandang") end
+ local allHungry, hungry = sheepHunger()
+ if not allHungry then list = {} end  -- kotoran ditahan sampai semua domba lapar
  local isi, cap = tank()
  if shouldUnload(#list, isi, cap) then
   return unload(m)
@@ -476,7 +712,10 @@ local function collectStep(m)
  if #list == 0 then
   release()
   dismount()
-  return setStatus(string.format("kandang bersih | muatan %d/%d", isi, cap))
+  if not allHungry then
+   return idleStatus(string.format("tunggu domba lapar %d/%d | muatan %d", hungry, CFG.requiredSheep, isi))
+  end
+  return idleStatus(string.format("kandang bersih | muatan %d/%d", isi, cap))
  end
  local akar = m.PrimaryPart or m:FindFirstChild("Akar")
  local target, near = pickTarget(list, akar.Position)
@@ -493,6 +732,7 @@ local function collectStep(m)
   local isi2, cap2 = tank()
   if around == 0 or isi2 >= cap2 then break end
   if yieldReason() then return end
+  if not sheepHunger() or #iceList() > 0 then break end
   claim()
  end
 end
@@ -523,14 +763,26 @@ local function cycle()
  end
  local reason = yieldReason(true)
  if reason then return waitFree(reason) end
+ if scoutIfFar() then return end
  local list = dungList()
  if not list then return setStatus("belum punya kandang") end
+ -- 1) Kristal Es: turun dari traktor dan ambil manual, tanpa menunggu domba lapar.
+ if #iceList(true) > 0 then
+  collectIce()
+  return
+ end
+ -- 2) Kotoran: hanya dengan traktor, dan hanya saat 18 domba lapar.
+ local allHungry, hungry = sheepHunger(true)
+ if not allHungry then list = {} end
  local isi, cap = tank()
  if #list == 0 and not shouldUnload(0, isi, cap) then
   release()
   local parked = getTractor()
   if parked and isMounted(parked) then dismount() end
-  return setStatus(string.format("kandang bersih | muatan %d/%d", isi, cap))
+  if not allHungry then
+   return idleStatus(string.format("tunggu domba lapar %d/%d | muatan %d", hungry, CFG.requiredSheep, isi))
+  end
+  return idleStatus(string.format("kandang bersih | muatan %d/%d", isi, cap))
  end
  claim()
  local m = getTractor()
@@ -564,7 +816,10 @@ task.spawn(function()
    release()
    task.wait(0.5)
   end
-  if enabled and lastRaw and lastRaw:find("bersih", 1, true) then task.wait(CFG.idle) end
+  if enabled and idlePause then
+   idlePause = false
+   task.wait(CFG.idle)
+  end
  end
  stop()
 end)
