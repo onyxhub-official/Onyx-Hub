@@ -7,6 +7,8 @@
 --   5) traktor mengalah ke FEED memakai syarat yang sama dengan feedOne di farm (18 domba lapar + palung hidup 0/100)
 --   6) Kristal Es diambil manual (turun dari traktor); kotoran hanya diambil saat 18 domba lapar;
 --      kalau karakter jauh dari kandang, pindah ke kandang dulu supaya area termuat (scout, pola yang sama dengan farm)
+--   7) FEED ditahan sampai semua kotoran dan kristal es bersih: traktor tidak mengalah ke feed dan tetap memegang
+--      flag ONYX_SANTA_MOVING selama masih ada sisa (kecuali jumlah sisa macet selama feedHoldMax)
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -36,6 +38,7 @@ local CFG = {
  iceRetry = 2,                  -- detik: jeda sebelum mencoba lagi kristal es yang gagal diambil
  scoutDistance = 60,            -- studs dari kandang (nilai sama dengan SCOUT_DISTANCE farm, belum dikalibrasi): lebih jauh -> pindah ke kandang dulu
  scoutRetry = 8,                -- detik antar perpindahan scout
+ feedHoldMax = 90,              -- detik: jumlah sisa kotoran+kristal tidak berubah selama ini (macet) -> feed tetap diberi giliran
 }
 local alive, enabled = true, false
 local mine, foreignSince = false, nil
@@ -198,6 +201,22 @@ local function ownPen()
  area = area and area:FindFirstChild("Lahan_Ternak")
  return kandang, area and area:FindFirstChild(kandang)
 end
+local dungList, iceList  -- didefinisikan di bawah, dipakai oleh dropsRemain/feedNeeded
+local dropWatch = { count = nil, at = 0 }
+-- Masih ada kotoran / kristal es di kandang? Dianggap tidak ada kalau jumlahnya macet (tidak berubah) selama feedHoldMax.
+local function dropsRemain()
+ local n = #(dungList() or {}) + #iceList()
+ local now = os.clock()
+ if n == 0 then
+  dropWatch.count = nil
+  return false
+ end
+ if dropWatch.count ~= n then
+  dropWatch.count = n
+  dropWatch.at = now
+ end
+ return now - dropWatch.at < CFG.feedHoldMax
+end
 local hungerCache = { at = -10, all = false, hungry = 0, total = 0 }
 -- Mengembalikan: semuaLapar, jumlahLapar, jumlahDomba. Di-cache 0.8 detik kecuali fresh = true.
 local function sheepHunger(fresh)
@@ -259,10 +278,19 @@ end
 local function feedNeeded(fresh)
  if farmState().feed ~= true then return false end
  if not sheepHunger(fresh) then return false end
+ local empty = false
  for _, feeder in ipairs(liveFeeders()) do
-  if readStock(feeder) == 0 then return true end
+  if readStock(feeder) == 0 then
+   empty = true
+   break
+  end
  end
- return false
+ if not empty then
+  dropWatch.count = nil
+  return false
+ end
+ -- Palung kosong dan semua domba lapar, tapi kotoran / kristal es belum bersih: feed menunggu, traktor lanjut bekerja.
+ return not dropsRemain()
 end
 local function yieldReason(fresh)
  local now = os.clock()
@@ -461,7 +489,7 @@ local function dropRoots()
  end
  return roots
 end
-local function iceList(fresh)
+function iceList(fresh)
  local now = os.clock()
  if not fresh and now - iceCache.at < 0.6 then return iceCache.list end
  local out, seen = {}, {}
@@ -578,7 +606,8 @@ local function collectIce()
   rounds += 1
   task.wait(0.1)
  end
- release()
+ -- Flag SANTA_MOVING sengaja tidak dilepas di sini: feed harus menunggu sampai kotoran juga bersih.
+ -- cycle() yang melepasnya saat kandang benar-benar bersih.
  return true
 end
 local function penPosition()
@@ -614,7 +643,6 @@ local function scoutIfFar()
  setStatus("jauh dari kandang, menuju kandang")
  root.CFrame = CFrame.new(penPos + Vector3.new(0, 4, 0))
  task.wait(1.5)
- release()
  return true
 end
 
@@ -622,7 +650,7 @@ local function rideHeight(m)
  local akar = m.PrimaryPart or m:FindFirstChild("Akar")
  return (akar and tonumber(akar:GetAttribute("TinggiAkar")) or 1) + 0.8
 end
-local function dungList()
+function dungList()
  local kandang = player:GetAttribute("Ternak_Kandang")
  if type(kandang) ~= "string" or kandang == "" then return nil end
  local lokal = workspace:FindFirstChild("TernakLokal")
