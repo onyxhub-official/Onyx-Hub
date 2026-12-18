@@ -9,6 +9,8 @@
 --      kalau karakter jauh dari kandang, pindah ke kandang dulu supaya area termuat (scout, pola yang sama dengan farm)
 --   7) FEED ditahan sampai semua kotoran dan kristal es bersih: traktor tidak mengalah ke feed dan tetap memegang
 --      flag ONYX_SANTA_MOVING selama masih ada sisa (kecuali jumlah sisa macet selama feedHoldMax)
+--   8) convert memakai total tangki + tas (Masukkan memproses keduanya); flag feed juga ditahan saat menunggu domba lapar
+--      kalau palung sudah 0/100 dan kotoran belum bersih, supaya feed tidak menyerobot begitu domba ke-18 lapar
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -25,9 +27,7 @@ local CFG = {
  claimMin = 1000,               -- ConvertConfig.KLAIM_MIN
  processTime = 4.5,             -- ConvertConfig.LAMA_PROSES
  fullRatio = 0.97,              -- tangki dianggap penuh di rasio ini
- minUnload = 200,               -- batas bawah mutlak: di bawah ini tidak pernah dikosongkan karena "bersih"
- minUnloadRatio = 0.5,          -- kandang bersih: kosongkan jika muatan >= rasio ini dari kapasitas tangki (belum dikalibrasi)
- cleanUnloadDelay = 180,        -- detik: kandang bersih selama ini dan muatan >= minUnload -> kosongkan juga
+ convertMin = 500,              -- kandang bersih: convert jika total tangki + tas >= ini (Masukkan memproses keduanya)
  requiredSheep = 18,            -- harus sama dengan REQUIRED_SHEEP di farm (feed hanya jalan saat semua domba lapar)
  unloadDistance = 20,           -- jarak parkir dari pusat mesin (harus < machineRange)
  claimGold = true,              -- klaim gold otomatis setelah proses selesai
@@ -62,6 +62,7 @@ local function setStatus(text)
  paint()
 end
 local idlePause = false
+local holdFeed, yielding = false, false
 local function idleStatus(text)
  idlePause = true
  setStatus(text)
@@ -103,13 +104,15 @@ local function claim()
  mine = true
  genv.ONYX_SANTA_MOVING = true
 end
-local function release()
+local function release(force)
+ if holdFeed and not force then return end  -- feed sedang ditahan: flag tidak dilepas
  if mine and genv.ONYX_SANTA_MOVING == true then genv.ONYX_SANTA_MOVING = false end
  mine = false
 end
 local function stop()
  alive, enabled = false, false
- release()
+ holdFeed = false
+ release(true)
  pcall(function() if btn then btn:Destroy() end end)
  genv.ONYX_TRAKTOR_API = nil
  if genv.ONYX_TRAKTOR_STOP == stop then genv.ONYX_TRAKTOR_STOP = nil end
@@ -204,14 +207,15 @@ end
 local dungList, iceList  -- didefinisikan di bawah, dipakai oleh dropsRemain/feedNeeded
 local dropWatch = { count = nil, at = 0 }
 -- Masih ada kotoran / kristal es di kandang? Dianggap tidak ada kalau jumlahnya macet (tidak berubah) selama feedHoldMax.
-local function dropsRemain()
+-- Penghitung macet hanya berjalan saat traktor boleh bekerja (canWork = semua domba lapar).
+local function dropsRemain(canWork)
  local n = #(dungList() or {}) + #iceList()
  local now = os.clock()
  if n == 0 then
   dropWatch.count = nil
   return false
  end
- if dropWatch.count ~= n then
+ if dropWatch.count ~= n or not canWork then
   dropWatch.count = n
   dropWatch.at = now
  end
@@ -275,22 +279,30 @@ local function liveFeeders()
  end
  return out
 end
+local function feedStockEmpty()
+ for _, feeder in ipairs(liveFeeders()) do
+  if readStock(feeder) == 0 then return true end
+ end
+ return false
+end
 local function feedNeeded(fresh)
  if farmState().feed ~= true then return false end
  if not sheepHunger(fresh) then return false end
- local empty = false
- for _, feeder in ipairs(liveFeeders()) do
-  if readStock(feeder) == 0 then
-   empty = true
-   break
-  end
- end
- if not empty then
+ if not feedStockEmpty() then
   dropWatch.count = nil
   return false
  end
  -- Palung kosong dan semua domba lapar, tapi kotoran / kristal es belum bersih: feed menunggu, traktor lanjut bekerja.
- return not dropsRemain()
+ return not dropsRemain(true)
+end
+-- Feed "siap jalan" begitu domba ke-18 lapar: palung 0/100 dan kotoran / kristal es belum bersih.
+local function feedArmed()
+ if farmState().feed ~= true then return false end
+ if not feedStockEmpty() then
+  dropWatch.count = nil
+  return false
+ end
+ return dropsRemain((sheepHunger()))
 end
 local function yieldReason(fresh)
  local now = os.clock()
@@ -690,21 +702,16 @@ local function nearestMachine(from)
  end
  return best
 end
--- Kosongkan tangki hanya jika: hampir penuh; ATAU kandang bersih dan muatan >= rasio kapasitas;
--- ATAU kandang sudah bersih lama dan masih ada sisa >= minUnload. Mencegah bolak-balik ke mesin untuk muatan kecil.
-local cleanSince = nil
+-- Isi tas (kotoran + kristal es). Tombol Masukkan memproses isi tas dan isi tangki traktor sekaligus.
+local function bagCount()
+ return (tonumber(player:GetAttribute("Kotoran_Tas")) or 0) + (tonumber(player:GetAttribute("Kotoran_Es")) or 0)
+end
+-- Kosongkan/convert hanya jika: tangki hampir penuh; ATAU kandang bersih dan total tangki + tas >= convertMin.
 local function shouldUnload(count, isi, cap)
  if isi >= cap * CFG.fullRatio then return true end
- if count > 0 then
-  cleanSince = nil
-  return false
- end
- cleanSince = cleanSince or os.clock()
- if isi >= math.max(CFG.minUnload, cap * CFG.minUnloadRatio) then return true end
- return isi >= CFG.minUnload and os.clock() - cleanSince >= CFG.cleanUnloadDelay
+ return count == 0 and isi + bagCount() >= CFG.convertMin
 end
 local function unload(m)
- cleanSince = nil
  local akar = m.PrimaryPart or m:FindFirstChild("Akar")
  local machine = akar and nearestMachine(akar.Position)
  if not machine then return setStatus("mesin convert tidak ditemukan") end
@@ -717,7 +724,9 @@ local function unload(m)
  task.wait(0.9)
  local ok, res = pcall(function() return rfMasukkan:InvokeServer() end)
  if not (ok and type(res) == "table" and res.ok) then
-  log("masukkan gagal: " .. tostring(ok and type(res) == "table" and res.msg or res))
+  local why = tostring(ok and type(res) == "table" and res.msg or res)
+  log("masukkan gagal: " .. why)
+  setStatus("masukkan gagal: " .. why)
   task.wait(2)
   return
  end
@@ -741,9 +750,9 @@ local function collectStep(m)
   release()
   dismount()
   if not allHungry then
-   return idleStatus(string.format("tunggu domba lapar %d/%d | muatan %d", hungry, CFG.requiredSheep, isi))
+   return idleStatus(string.format("tunggu domba lapar %d/%d | T%d tas%d", hungry, CFG.requiredSheep, isi, bagCount()))
   end
-  return idleStatus(string.format("kandang bersih | muatan %d/%d", isi, cap))
+  return idleStatus(string.format("kandang bersih | T%d/%d tas%d", isi, cap, bagCount()))
  end
  local akar = m.PrimaryPart or m:FindFirstChild("Akar")
  local target, near = pickTarget(list, akar.Position)
@@ -765,7 +774,9 @@ local function collectStep(m)
  end
 end
 local function waitFree(reason)
- release()
+ yielding = true
+ holdFeed = false
+ release(true)
  local m = getTractor()
  if m and isMounted(m) then
   setStatus("turun: " .. reason)
@@ -776,13 +787,19 @@ local function waitFree(reason)
   local r = yieldReason(true)
   if r then
    freeSince = nil
-   setStatus("menunggu " .. r)
+   local label = r
+   if r == "pakan" and dropWatch.count then label = "pakan (sisa " .. dropWatch.count .. " macet)" end
+   setStatus("menunggu " .. label)
   else
    freeSince = freeSince or os.clock()
-   if os.clock() - freeSince >= CFG.quiet then return end
+   if os.clock() - freeSince >= CFG.quiet then
+    yielding = false
+    return
+   end
   end
   task.wait(0.5)
  end
+ yielding = false
 end
 local function cycle()
  if farmState().pickup == true then
@@ -808,9 +825,9 @@ local function cycle()
   local parked = getTractor()
   if parked and isMounted(parked) then dismount() end
   if not allHungry then
-   return idleStatus(string.format("tunggu domba lapar %d/%d | muatan %d", hungry, CFG.requiredSheep, isi))
+   return idleStatus(string.format("tunggu domba lapar %d/%d | T%d tas%d", hungry, CFG.requiredSheep, isi, bagCount()))
   end
-  return idleStatus(string.format("kandang bersih | muatan %d/%d", isi, cap))
+  return idleStatus(string.format("kandang bersih | T%d/%d tas%d", isi, cap, bagCount()))
  end
  claim()
  local m = getTractor()
@@ -830,6 +847,20 @@ local function cycle()
  end
  collectStep(m)
 end
+-- Penahan feed: selama feed "siap jalan" (palung 0/100 dan kotoran / kristal es belum bersih), flag SANTA_MOVING
+-- dipegang terus, termasuk saat traktor menunggu domba lapar, supaya feed tidak menyerobot begitu domba ke-18 lapar.
+task.spawn(function()
+ while hubAlive() do
+  task.wait(0.4)
+  if enabled and not yielding then
+   local okArmed, armed = pcall(feedArmed)
+   holdFeed = okArmed and armed == true
+   if holdFeed then claim() end
+  else
+   holdFeed = false
+  end
+ end
+end)
 task.spawn(function()
  while hubAlive() do
   if enabled then
@@ -841,12 +872,12 @@ task.spawn(function()
    end
    task.wait(0.2)
   else
-   release()
+   release(true)
    task.wait(0.5)
   end
   if enabled and idlePause then
    idlePause = false
-   task.wait(CFG.idle)
+   task.wait(holdFeed and 0.5 or CFG.idle)
   end
  end
  stop()
