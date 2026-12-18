@@ -11,6 +11,7 @@
 --      flag ONYX_SANTA_MOVING selama masih ada sisa (kecuali jumlah sisa macet selama feedHoldMax)
 --   8) convert memakai total tangki + tas (Masukkan memproses keduanya); flag feed juga ditahan saat menunggu domba lapar
 --      kalau palung sudah 0/100 dan kotoran belum bersih, supaya feed tidak menyerobot begitu domba ke-18 lapar
+--   9) parkir ke mesin convert dicoba bertahap makin dekat kalau server menjawab "Terlalu jauh dari mesin"
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -29,7 +30,7 @@ local CFG = {
  fullRatio = 0.97,              -- tangki dianggap penuh di rasio ini
  convertMin = 500,              -- kandang bersih: convert jika total tangki + tas >= ini (Masukkan memproses keduanya)
  requiredSheep = 18,            -- harus sama dengan REQUIRED_SHEEP di farm (feed hanya jalan saat semua domba lapar)
- unloadDistance = 20,           -- jarak parkir dari pusat mesin (harus < machineRange)
+ unloadSteps = { 12, 8, 5, 3 }, -- jarak parkir dari pusat mesin, dicoba berurutan selama server menjawab "terlalu jauh" (belum dikalibrasi)
  claimGold = true,              -- klaim gold otomatis setelah proses selesai
  quiet = 4, idle = 3,           -- detik: tenang sebelum lanjut / jeda saat kandang bersih
  tpSpeed = 70,                  -- studs/detik kecepatan gerak traktor (BELUM dikalibrasi, naikkan/turunkan sendiri)
@@ -711,6 +712,7 @@ local function shouldUnload(count, isi, cap)
  if isi >= cap * CFG.fullRatio then return true end
  return count == 0 and isi + bagCount() >= CFG.convertMin
 end
+local unloadStart = 1  -- indeks jarak yang terakhir berhasil, dipakai sebagai titik awal berikutnya
 local function unload(m)
  local akar = m.PrimaryPart or m:FindFirstChild("Akar")
  local machine = akar and nearestMachine(akar.Position)
@@ -719,14 +721,26 @@ local function unload(m)
  local dir = (akar.Position - mp) * Vector3.new(1, 0, 1)
  dir = dir.Magnitude > 1 and dir.Unit or Vector3.new(1, 0, 0)
  claim()
- setStatus("kosongkan tangki ke mesin")
- moveTractor(m, mp + dir * CFG.unloadDistance + Vector3.new(0, rideHeight(m) + 1, 0))
- task.wait(0.9)
- local ok, res = pcall(function() return rfMasukkan:InvokeServer() end)
- if not (ok and type(res) == "table" and res.ok) then
-  local why = tostring(ok and type(res) == "table" and res.msg or res)
-  log("masukkan gagal: " .. why)
-  setStatus("masukkan gagal: " .. why)
+ local res, why
+ local steps = CFG.unloadSteps
+ for i = unloadStart, #steps do
+  local dist = steps[i]
+  setStatus("kosongkan tangki ke mesin | jarak " .. dist)
+  moveTractor(m, mp + dir * dist + Vector3.new(0, rideHeight(m) + 1, 0))
+  task.wait(0.9)
+  local ok, r = pcall(function() return rfMasukkan:InvokeServer() end)
+  if ok and type(r) == "table" and r.ok then
+   res = r
+   unloadStart = i
+   break
+  end
+  why = tostring(ok and type(r) == "table" and r.msg or r)
+  log(string.format("masukkan gagal (jarak %d): %s", dist, why))
+  if not why:lower():find("jauh", 1, true) then break end
+ end
+ if not res then
+  setStatus("masukkan gagal: " .. (why or "?"))
+  unloadStart = 1
   task.wait(2)
   return
  end
